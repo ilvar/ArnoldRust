@@ -1,0 +1,12 @@
+name: Test
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  compatibility:
+    runs-on: ubuntu-latest
+    container: rust:1-bookworm
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo test --locked
