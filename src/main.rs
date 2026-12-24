@@ -1,25 +1,23 @@
 use std::{
     env,
     error::Error,
-    ffi::{OsStr, OsString},
+    ffi::OsStr,
     fs,
     io::{self, Write},
     path::{self, Path, PathBuf},
-    process::{self, Command, ExitStatus, Stdio},
+    process::{self, Command, ExitStatus},
 };
 
 const USAGE: &str = "\
 Usage: arnoldrust [--emit-c | --run] [-o OUTPUT] INPUT.arnoldc
        arnoldrust --help
 
-By default, build a native executable next to INPUT.
+By default, build a standalone Linux x86-64 executable next to INPUT.
   --emit-c      Write C11 source instead (default output: INPUT with .c extension)
   --run, -run   Build and run the native executable
   -o OUTPUT     Set the output path
   -h, --help    Show this help
-  --            End option parsing
-
-Native builds use cc, or the executable specified by CC.";
+  --            End option parsing";
 
 type Result<T, E = Box<dyn Error>> = std::result::Result<T, E>;
 
@@ -182,48 +180,25 @@ impl Drop for StagingDir {
     }
 }
 
-fn build_native(source: &str, output: &Path) -> Result<()> {
-    let compiler = env::var_os("CC").unwrap_or_else(|| OsString::from("cc"));
-    let mut child = Command::new(&compiler)
-        .args(["-x", "c", "-std=c11", "-O2", "-o"])
-        .arg(output)
-        .arg("-")
-        .stdin(Stdio::piped())
-        .spawn()
-        .map_err(|error| format!("cannot start C compiler {compiler:?}: {error}"))?;
-    let written = child
-        .stdin
-        .take()
-        .expect("piped compiler stdin")
-        .write_all(source.as_bytes());
-    let status = child
-        .wait()
-        .map_err(|error| format!("cannot wait for C compiler: {error}"))?;
-    if !status.success() {
-        return Err(format!("C compiler exited with {status}").into());
-    }
-    written.map_err(|error| format!("cannot write C source to compiler: {error}"))?;
-    Ok(())
-}
-
-fn write_output(source: &str, mode: Mode, output: &Path) -> Result<()> {
+fn write_output(bytes: &[u8], mode: Mode, output: &Path) -> Result<()> {
     let stage = StagingDir::create(output)
         .map_err(|error| format!("cannot stage output {}: {error}", output.display()))?;
     let staged = stage.0.join("output");
-    let staged = match mode {
-        Mode::EmitC => {
-            let staged = staged.with_extension("c");
-            fs::write(&staged, source).map_err(|error| {
-                format!("cannot write C source for {}: {error}", output.display())
-            })?;
-            staged
-        }
-        Mode::Build | Mode::Run => {
-            let staged = staged.with_extension(env::consts::EXE_EXTENSION);
-            build_native(source, &staged)?;
-            staged
-        }
-    };
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(if matches!(mode, Mode::EmitC) {
+            0o666
+        } else {
+            0o777
+        });
+    }
+    options
+        .open(&staged)
+        .and_then(|mut file| file.write_all(bytes))
+        .map_err(|error| format!("cannot write output {}: {error}", output.display()))?;
     fs::rename(staged, output)
         .map_err(|error| format!("cannot install output {}: {error}", output.display()))?;
     Ok(())
@@ -265,8 +240,18 @@ fn run() -> Result<i32> {
     check_output(&input, &output)?;
     let source = fs::read_to_string(&input)
         .map_err(|error| format!("cannot read {}: {error}", input.display()))?;
-    let c = arnoldrust::compile(&source)?;
-    write_output(&c, mode, &output)?;
+    let bytes = match mode {
+        Mode::EmitC => arnoldrust::compile(&source)?.into_bytes(),
+        Mode::Build | Mode::Run if cfg!(all(target_os = "linux", target_arch = "x86_64")) => {
+            arnoldrust::compile_linux_x86_64(&source)?
+        }
+        Mode::Build | Mode::Run => {
+            return Err(
+                "native compilation requires Linux x86-64; use --emit-c on other hosts".into(),
+            );
+        }
+    };
+    write_output(&bytes, mode, &output)?;
 
     if let Mode::Run = mode {
         let status = Command::new(&output)

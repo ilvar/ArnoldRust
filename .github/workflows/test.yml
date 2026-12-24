@@ -1,12 +1,72 @@
 name: Test
-on: [push, pull_request]
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
 permissions:
   contents: read
+
+env:
+  ARCHIVE: arnoldrust-linux-x86_64.tar.gz
+
 jobs:
   compatibility:
     runs-on: ubuntu-latest
-    container: rust:1-bookworm
-    timeout-minutes: 5
+    timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
-      - run: cargo test --locked
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Test native compiler
+        run: cargo test --locked
+      - name: Build static Linux compiler
+        run: |
+          rustup target add x86_64-unknown-linux-musl
+          cargo build --locked --release --target x86_64-unknown-linux-musl
+      - name: Smoke-test and package standalone compiler
+        run: |
+          compiler=target/x86_64-unknown-linux-musl/release/arnoldrust
+          headers="$(readelf --program-headers --wide "$compiler")"
+          if grep -qw INTERP <<< "$headers"; then
+            echo "::error::The compiler requires a dynamic loader"
+            exit 1
+          fi
+
+          scratch="$(mktemp -d)"
+          trap 'rm -rf "$scratch"' EXIT
+          cp examples/Hello.arnoldc "$scratch/"
+          PATH='' CC="$scratch/missing-cc" "$compiler" \
+            "$scratch/Hello.arnoldc" -o "$scratch/hello"
+          PATH='' CC="$scratch/missing-cc" "$scratch/hello" > "$scratch/actual"
+          printf '%s\n' 'Hello, world!' > "$scratch/expected"
+          diff -u "$scratch/expected" "$scratch/actual"
+
+          tar -czf "$ARCHIVE" LICENSE THIRD_PARTY_LICENSES \
+            -C "${compiler%/*}" arnoldrust
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: ${{ env.ARCHIVE }}
+          archive: false
+          if-no-files-found: error
+
+  release:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && !github.event.deleted
+    needs: compatibility
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ env.ARCHIVE }}
+      - name: Publish tagged release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" "$ARCHIVE" \
+            --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes

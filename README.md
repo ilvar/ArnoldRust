@@ -1,23 +1,26 @@
 # ArnoldRust
 
-A Rust compiler for [ArnoldC](https://github.com/lhartikk/ArnoldC). It lowers ArnoldC to C11 and uses your system C compiler to produce a native executable. The resulting program needs neither ArnoldRust nor a language runtime to start.
+A standalone compiler for [ArnoldC](https://github.com/lhartikk/ArnoldC) on Linux x86-64. It writes ELF executables directly. The prebuilt compiler and the programs it produces need no Rust, C compiler, linker, or language runtime installed.
 
 ## Quick start
 
-Install stable Rust and a C11 compiler available as `cc`. Set `CC` to the compiler executable if it has another name.
+Download `arnoldrust-linux-x86_64.tar.gz` from [GitHub Releases](https://github.com/ilvar/ArnoldRust/releases/latest), then extract it alongside an ArnoldC source file such as [Hello.arnoldc](examples/Hello.arnoldc):
 
 ```sh
-cargo run -- --run examples/Hello.arnoldc
-cargo run -- examples/Hello.arnoldc -o hello
+tar -xzf arnoldrust-linux-x86_64.tar.gz
+./arnoldrust --run Hello.arnoldc
+./arnoldrust Hello.arnoldc -o hello
 ./hello
 ```
 
-Without `-o`, the executable goes next to the input with its `.arnoldc` extension removed (or replaced with `.exe` on Windows). `--run` builds and executes that same artifact. To inspect the generated C or compile it yourself:
+Without `-o`, the executable goes next to the input with its extension removed. `--run` builds and executes that same file. `--emit-c` is the portable alternative when targeting another platform or compiling with a C toolchain:
 
 ```sh
-cargo run -- --emit-c examples/Hello.arnoldc -o hello.c
+./arnoldrust --emit-c Hello.arnoldc -o hello.c
 cc -std=c11 hello.c -o hello
 ```
+
+To build from source instead, run `cargo build --locked --release`. GitHub Actions also builds downloadable Linux binaries on pushes and publishes the archive on version tags.
 
 ## Language support
 

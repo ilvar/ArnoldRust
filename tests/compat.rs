@@ -37,7 +37,12 @@ impl Drop for Scratch {
 }
 
 fn compiler() -> Command {
-    Command::new(env!("CARGO_BIN_EXE_arnoldrust"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_arnoldrust"));
+    command
+        .env_clear()
+        .env("PATH", "")
+        .env("CC", "/no-such-compiler");
+    command
 }
 
 fn compile(source_path: &Path) -> PathBuf {
@@ -78,8 +83,25 @@ fn stdout(result: Output) -> String {
         .replace("\r\n", "\n")
 }
 
-#[test]
-fn upstream_examples() {
+fn compile_c(source_path: &Path) -> PathBuf {
+    let binary = source_path.with_extension("c-backend");
+    let result = Command::new(std::env::var_os("CC").unwrap_or_else(|| "cc".into()))
+        .args(["-std=c11", "-pedantic-errors"])
+        .arg(source_path)
+        .arg("-o")
+        .arg(&binary)
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}: {}",
+        source_path.display(),
+        String::from_utf8_lossy(&result.stderr)
+    );
+    binary
+}
+
+fn upstream_examples(build: impl Fn(&Path) -> PathBuf) {
     let dir = Scratch::new();
     for (i, case) in include_str!("cases.txt")
         .split_terminator("===\n")
@@ -87,7 +109,7 @@ fn upstream_examples() {
     {
         let (source, output) = case.split_once("---\n").unwrap();
         let source_path = dir.write(&format!("Example{i}.arnoldc"), source);
-        let binary = compile(&source_path);
+        let binary = build(&source_path);
         let input: &[u8] = if source.contains("I WANT TO ASK YOU A BUNCH OF QUESTIONS") {
             b"123\n"
         } else {
@@ -99,6 +121,55 @@ fn upstream_examples() {
             "case {i}\n{source}"
         );
     }
+}
+
+#[test]
+fn upstream_examples_as_standalone_elf() {
+    upstream_examples(compile);
+}
+
+#[test]
+fn upstream_examples_as_portable_c() {
+    upstream_examples(|source_path| {
+        let c = source_path.with_extension("c");
+        let source = fs::read_to_string(source_path).unwrap();
+        fs::write(&c, arnoldrust::compile(&source).unwrap()).unwrap();
+        compile_c(&c)
+    });
+}
+
+#[test]
+fn wide_calls_pass_arguments_by_value_and_restore_stack() {
+    let dir = Scratch::new();
+    let source = dir.write(
+        "calls.arnoldc",
+        "IT'S SHOWTIME\n\
+        HEY CHRISTMAS TREE result\nYOU SET US UP 0\n\
+        HEY CHRISTMAS TREE untouched\nYOU SET US UP 8\n\
+        GET YOUR ASS TO MARS result\nDO IT NOW wide 1 2 3 4 5 6 7 untouched\n\
+        TALK TO THE HAND result\nTALK TO THE HAND untouched\n\
+        GET YOUR ASS TO MARS result\nDO IT NOW wide -2 2 3 4 5 6 -7 untouched\n\
+        TALK TO THE HAND result\n\
+        GET YOUR ASS TO MARS result\nDO IT NOW implicit\n\
+        TALK TO THE HAND result\nYOU HAVE BEEN TERMINATED\n\
+        LISTEN TO ME VERY CAREFULLY wide\n\
+        I NEED YOUR CLOTHES YOUR BOOTS AND YOUR MOTORCYCLE a\n\
+        I NEED YOUR CLOTHES YOUR BOOTS AND YOUR MOTORCYCLE b\n\
+        I NEED YOUR CLOTHES YOUR BOOTS AND YOUR MOTORCYCLE c\n\
+        I NEED YOUR CLOTHES YOUR BOOTS AND YOUR MOTORCYCLE d\n\
+        I NEED YOUR CLOTHES YOUR BOOTS AND YOUR MOTORCYCLE e\n\
+        I NEED YOUR CLOTHES YOUR BOOTS AND YOUR MOTORCYCLE f\n\
+        I NEED YOUR CLOTHES YOUR BOOTS AND YOUR MOTORCYCLE g\n\
+        I NEED YOUR CLOTHES YOUR BOOTS AND YOUR MOTORCYCLE h\n\
+        GIVE THESE PEOPLE AIR\n\
+        GET TO THE CHOPPER h\nHERE IS MY INVITATION h\nGET UP g\nYOU'RE FIRED a\nENOUGH TALK\n\
+        I'LL BE BACK h\nHASTA LA VISTA, BABY\n\
+        LISTEN TO ME VERY CAREFULLY implicit\nGIVE THESE PEOPLE AIR\nHASTA LA VISTA, BABY",
+    );
+    assert_eq!(
+        stdout(run(Command::new(compile(&source)), b"")),
+        "15\n8\n-2\n1\n"
+    );
 }
 
 #[test]
@@ -139,6 +210,11 @@ fn input_reads_multiple_tokens_and_reports_invalid_numbers() {
     let binary = compile(&source);
     assert_eq!(
         stdout(run(Command::new(&binary), b" +2147483647\t-2147483648")),
+        "2147483647\n-2147483648\n"
+    );
+    let split_token = format!("{}+2147483647\t-2147483648", " ".repeat(4095));
+    assert_eq!(
+        stdout(run(Command::new(&binary), split_token.as_bytes())),
         "2147483647\n-2147483648\n"
     );
     for (input, message) in [
@@ -233,25 +309,8 @@ fn cli_emits_c_and_runs_native_output() {
         String::from_utf8_lossy(&result.stderr)
     );
 
-    let binary = dir
-        .0
-        .join("external")
-        .with_extension(std::env::consts::EXE_EXTENSION);
-    let mut cc = Command::new(std::env::var_os("CC").unwrap_or_else(|| "cc".into()));
-    let result = cc
-        .args(["-std=c11", "-pedantic-errors"])
-        .arg(&c)
-        .arg("-o")
-        .arg(&binary)
-        .output()
-        .unwrap();
-    assert!(
-        result.status.success(),
-        "{}",
-        String::from_utf8_lossy(&result.stderr)
-    );
     let expected = "café??/\nline\0end\n";
-    assert_eq!(stdout(run(Command::new(binary), b"")), expected);
+    assert_eq!(stdout(run(Command::new(compile_c(&c)), b"")), expected);
 
     let mut cli = compiler();
     cli.arg("--run").arg(&source);
@@ -276,11 +335,11 @@ fn failed_compile_preserves_input_and_previous_output() {
     assert_eq!(fs::read_to_string(&source).unwrap(), program);
 
     let output = dir.write("existing", "previous build");
+    let invalid = dir.write("invalid.arnoldc", "IT'S SHOWTIME\nCHILL");
     let result = compiler()
-        .env("CC", dir.0.join("missing-cc"))
         .arg("-o")
         .arg(&output)
-        .arg(source)
+        .arg(invalid)
         .output()
         .unwrap();
     assert!(!result.status.success());

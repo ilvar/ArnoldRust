@@ -1,6 +1,8 @@
-//! Compile ArnoldC into a self-contained C11 translation unit.
+//! Compile ArnoldC into a Linux executable or a self-contained C11 translation unit.
 
-mod native;
+mod c;
+mod ir;
+mod linux;
 mod parser;
 
 use std::fmt;
@@ -31,5 +33,12 @@ impl std::error::Error for CompileError {}
 
 /// Validate ArnoldC source and emit C11 that can be compiled with a system C compiler.
 pub fn compile(source: &str) -> Result<String, CompileError> {
-    native::generate(&parser::parse(source)?)
+    let methods = parser::parse(source)?;
+    Ok(c::generate(&ir::lower(&methods)?))
+}
+
+/// Compile ArnoldC directly into a Linux x86-64 ELF image.
+pub fn compile_linux_x86_64(source: &str) -> Result<Vec<u8>, CompileError> {
+    let methods = parser::parse(source)?;
+    linux::generate(&ir::lower(&methods)?)
 }
