@@ -1,20 +1,22 @@
-//! Compile ArnoldC into a Linux executable or a self-contained C11 translation unit.
+//! Interpret ArnoldC source with caller-provided input and output streams.
 
-mod c;
-mod ir;
-mod linux;
+mod interpreter;
 mod parser;
+mod program;
 
-use std::fmt;
+use std::{
+    fmt,
+    io::{BufRead, Write},
+};
 
-/// A source error with a one-based ArnoldC line number.
+/// A source or runtime error with a one-based ArnoldC line number.
 #[derive(Debug)]
-pub struct CompileError {
+pub struct Error {
     line: usize,
     message: String,
 }
 
-impl CompileError {
+impl Error {
     fn at(line: usize, message: impl Into<String>) -> Self {
         Self {
             line,
@@ -23,22 +25,18 @@ impl CompileError {
     }
 }
 
-impl fmt::Display for CompileError {
+impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "line {}: {}", self.line, self.message)
     }
 }
 
-impl std::error::Error for CompileError {}
+impl std::error::Error for Error {}
 
-/// Validate ArnoldC source and emit C11 that can be compiled with a system C compiler.
-pub fn compile(source: &str) -> Result<String, CompileError> {
-    let methods = parser::parse(source)?;
-    Ok(c::generate(&ir::lower(&methods)?))
-}
-
-/// Compile ArnoldC directly into a Linux x86-64 ELF image.
-pub fn compile_linux_x86_64(source: &str) -> Result<Vec<u8>, CompileError> {
-    let methods = parser::parse(source)?;
-    linux::generate(&ir::lower(&methods)?)
+/// Validate ArnoldC source and execute its `IT'S SHOWTIME` block.
+///
+/// Integer input is read from `input`, and `TALK TO THE HAND` writes to `output`.
+pub fn interpret(source: &str, input: impl BufRead, output: impl Write) -> Result<(), Error> {
+    let (main, methods) = program::resolve(&parser::parse(source)?)?;
+    interpreter::run(main, &methods, input, output)
 }
