@@ -1,9 +1,6 @@
-The prebuilt ArnoldRust Linux compiler includes these MIT-licensed components:
+The prebuilt ArnoldRust Linux interpreter includes these MIT-licensed components:
 
-iced-x86 — https://github.com/icedland/iced
-Copyright (C) 2018-present iced project and contributors
-
-lazy_static and Rust standard library — https://www.rust-lang.org/
+Rust standard library — https://www.rust-lang.org/
 Copyright (c) 2010 The Rust Project Developers
 
 musl libc — https://musl.libc.org/

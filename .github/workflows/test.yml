@@ -21,32 +21,31 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Test native compiler
+      - name: Test interpreter
         run: cargo test --locked
-      - name: Build static Linux compiler
+      - name: Build static Linux interpreter
         run: |
           rustup target add x86_64-unknown-linux-musl
           cargo build --locked --release --target x86_64-unknown-linux-musl
-      - name: Smoke-test and package standalone compiler
+      - name: Smoke-test and package standalone interpreter
         run: |
-          compiler=target/x86_64-unknown-linux-musl/release/arnoldrust
-          headers="$(readelf --program-headers --wide "$compiler")"
+          interpreter=target/x86_64-unknown-linux-musl/release/arnoldrust
+          headers="$(readelf --program-headers --wide "$interpreter")"
           if grep -qw INTERP <<< "$headers"; then
-            echo "::error::The compiler requires a dynamic loader"
+            echo "::error::The interpreter requires a dynamic loader"
             exit 1
           fi
 
           scratch="$(mktemp -d)"
           trap 'rm -rf "$scratch"' EXIT
           cp examples/Hello.arnoldc "$scratch/"
-          PATH='' CC="$scratch/missing-cc" "$compiler" \
-            "$scratch/Hello.arnoldc" -o "$scratch/hello"
-          PATH='' CC="$scratch/missing-cc" "$scratch/hello" > "$scratch/actual"
+          PATH='' "$interpreter" "$scratch/Hello.arnoldc" > "$scratch/actual"
+          test ! -e "$scratch/Hello"
           printf '%s\n' 'Hello, world!' > "$scratch/expected"
           diff -u "$scratch/expected" "$scratch/actual"
 
           tar -czf "$ARCHIVE" LICENSE THIRD_PARTY_LICENSES \
-            -C "${compiler%/*}" arnoldrust
+            -C "${interpreter%/*}" arnoldrust
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           path: ${{ env.ARCHIVE }}

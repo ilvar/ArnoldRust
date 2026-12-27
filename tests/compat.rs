@@ -1,7 +1,7 @@
 use std::{
     fs,
     io::Write,
-    path::{Path, PathBuf},
+    path::PathBuf,
     process::{Command, Output, Stdio},
     sync::atomic::{AtomicUsize, Ordering},
 };
@@ -36,24 +36,10 @@ impl Drop for Scratch {
     }
 }
 
-fn compiler() -> Command {
+fn interpreter() -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_arnoldrust"));
+    command.env_clear().env("PATH", "");
     command
-        .env_clear()
-        .env("PATH", "")
-        .env("CC", "/no-such-compiler");
-    command
-}
-
-fn compile(source_path: &Path) -> PathBuf {
-    let result = compiler().arg(source_path).output().unwrap();
-    assert!(
-        result.status.success(),
-        "{}: {}",
-        source_path.display(),
-        String::from_utf8_lossy(&result.stderr)
-    );
-    source_path.with_extension(std::env::consts::EXE_EXTENSION)
 }
 
 fn run(mut command: Command, input: &[u8]) -> Output {
@@ -83,25 +69,8 @@ fn stdout(result: Output) -> String {
         .replace("\r\n", "\n")
 }
 
-fn compile_c(source_path: &Path) -> PathBuf {
-    let binary = source_path.with_extension("c-backend");
-    let result = Command::new(std::env::var_os("CC").unwrap_or_else(|| "cc".into()))
-        .args(["-std=c11", "-pedantic-errors"])
-        .arg(source_path)
-        .arg("-o")
-        .arg(&binary)
-        .output()
-        .unwrap();
-    assert!(
-        result.status.success(),
-        "{}: {}",
-        source_path.display(),
-        String::from_utf8_lossy(&result.stderr)
-    );
-    binary
-}
-
-fn upstream_examples(build: impl Fn(&Path) -> PathBuf) {
+#[test]
+fn interprets_upstream_examples() {
     let dir = Scratch::new();
     for (i, case) in include_str!("cases.txt")
         .split_terminator("===\n")
@@ -109,37 +78,19 @@ fn upstream_examples(build: impl Fn(&Path) -> PathBuf) {
     {
         let (source, output) = case.split_once("---\n").unwrap();
         let source_path = dir.write(&format!("Example{i}.arnoldc"), source);
-        let binary = build(&source_path);
+        let mut cli = interpreter();
+        cli.arg(source_path);
         let input: &[u8] = if source.contains("I WANT TO ASK YOU A BUNCH OF QUESTIONS") {
             b"123\n"
         } else {
             b""
         };
-        assert_eq!(
-            stdout(run(Command::new(binary), input)),
-            output,
-            "case {i}\n{source}"
-        );
+        assert_eq!(stdout(run(cli, input)), output, "case {i}\n{source}");
     }
 }
 
 #[test]
-fn upstream_examples_as_standalone_elf() {
-    upstream_examples(compile);
-}
-
-#[test]
-fn upstream_examples_as_portable_c() {
-    upstream_examples(|source_path| {
-        let c = source_path.with_extension("c");
-        let source = fs::read_to_string(source_path).unwrap();
-        fs::write(&c, arnoldrust::compile(&source).unwrap()).unwrap();
-        compile_c(&c)
-    });
-}
-
-#[test]
-fn wide_calls_pass_arguments_by_value_and_restore_stack() {
+fn wide_calls_pass_arguments_by_value_and_keep_caller_locals() {
     let dir = Scratch::new();
     let source = dir.write(
         "calls.arnoldc",
@@ -166,10 +117,9 @@ fn wide_calls_pass_arguments_by_value_and_restore_stack() {
         I'LL BE BACK h\nHASTA LA VISTA, BABY\n\
         LISTEN TO ME VERY CAREFULLY implicit\nGIVE THESE PEOPLE AIR\nHASTA LA VISTA, BABY",
     );
-    assert_eq!(
-        stdout(run(Command::new(compile(&source)), b"")),
-        "15\n8\n-2\n1\n"
-    );
+    let mut cli = interpreter();
+    cli.arg(source);
+    assert_eq!(stdout(run(cli, b"")), "15\n8\n-2\n1\n");
 }
 
 #[test]
@@ -189,8 +139,10 @@ fn signed_arithmetic_and_old_assignment_value() {
         TALK TO THE HAND x\n\
         GET TO THE CHOPPER x\nHERE IS MY INVITATION 2147483647\nYOU'RE FIRED 2\nENOUGH TALK\n\
         TALK TO THE HAND x\nYOU HAVE BEEN TERMINATED");
+    let mut cli = interpreter();
+    cli.arg(source);
     assert_eq!(
-        stdout(run(Command::new(compile(&source)), b"")),
+        stdout(run(cli, b"")),
         "-2147483648\n-2147483648\n0\n-1\n2147483646\n-2\n"
     );
 }
@@ -207,14 +159,18 @@ fn input_reads_multiple_tokens_and_reports_invalid_numbers() {
         GET YOUR ASS TO MARS x\n{READ}TALK TO THE HAND x\nYOU HAVE BEEN TERMINATED"
         ),
     );
-    let binary = compile(&source);
+    let run_source = |input| {
+        let mut cli = interpreter();
+        cli.arg(&source);
+        run(cli, input)
+    };
     assert_eq!(
-        stdout(run(Command::new(&binary), b" +2147483647\t-2147483648")),
+        stdout(run_source(b" +2147483647\t-2147483648")),
         "2147483647\n-2147483648\n"
     );
     let split_token = format!("{}+2147483647\t-2147483648", " ".repeat(4095));
     assert_eq!(
-        stdout(run(Command::new(&binary), split_token.as_bytes())),
+        stdout(run_source(split_token.as_bytes())),
         "2147483647\n-2147483648\n"
     );
     for (input, message) in [
@@ -223,7 +179,7 @@ fn input_reads_multiple_tokens_and_reports_invalid_numbers() {
         ("+", "expected"),
         ("", "expected"),
     ] {
-        let result = run(Command::new(&binary), input.as_bytes());
+        let result = run_source(input.as_bytes());
         assert!(!result.status.success(), "{input:?}");
         assert!(
             String::from_utf8_lossy(&result.stderr).contains(message),
@@ -241,7 +197,9 @@ fn arithmetic_faults_fail_at_runtime() {
     ] {
         let source = dir.write("zero.arnoldc", &format!("IT'S SHOWTIME\nHEY CHRISTMAS TREE x\nYOU SET US UP 0\n\
             GET TO THE CHOPPER x\nHERE IS MY INVITATION 1\n{operator} 0\nENOUGH TALK\nYOU HAVE BEEN TERMINATED"));
-        let result = run(Command::new(compile(&source)), b"");
+        let mut cli = interpreter();
+        cli.arg(source);
+        let result = run(cli, b"");
         assert!(!result.status.success());
         assert!(String::from_utf8_lossy(&result.stderr).contains(message));
     }
@@ -255,7 +213,7 @@ fn rejects_malformed_and_ill_typed_programs() {
         "IT'S SHOWTIME\nCHILL\nYOU HAVE BEEN TERMINATED",
         "IT'S SHOWTIME\nTALK TO THE HAND 1);evil(\nYOU HAVE BEEN TERMINATED",
     ] {
-        assert!(arnoldrust::compile(source).is_err());
+        assert!(arnoldrust::interpret(source, &b""[..], std::io::sink()).is_err());
     }
     for (statement, methods, expected) in [
         (
@@ -276,13 +234,17 @@ fn rejects_malformed_and_ill_typed_programs() {
         ("I'LL BE BACK 1", "", "cannot return a value"),
     ] {
         let source = format!("IT'S SHOWTIME\n{statement}\nYOU HAVE BEEN TERMINATED\n{methods}");
-        let error = arnoldrust::compile(&source).unwrap_err().to_string();
+        let error = arnoldrust::interpret(&source, &b""[..], std::io::sink())
+            .unwrap_err()
+            .to_string();
         assert!(error.starts_with("line 2:"), "{error}");
         assert!(error.contains(expected), "{error}");
     }
     let source = "IT'S SHOWTIME\nBECAUSE I'M GOING TO SAY PLEASE 0\nHEY CHRISTMAS TREE x\n\
         YOU SET US UP 1\nYOU HAVE NO RESPECT FOR LOGIC\nTALK TO THE HAND x\nYOU HAVE BEEN TERMINATED";
-    let error = arnoldrust::compile(source).unwrap_err().to_string();
+    let error = arnoldrust::interpret(source, &b""[..], std::io::sink())
+        .unwrap_err()
+        .to_string();
     assert!(
         error.contains("line 6: variable x may be uninitialized"),
         "{error}"
@@ -290,58 +252,38 @@ fn rejects_malformed_and_ill_typed_programs() {
 }
 
 #[test]
-fn cli_emits_c_and_runs_native_output() {
+fn cli_runs_source_without_writing_files() {
     let dir = Scratch::new();
-    let source = dir.write(
-        "with spaces.arnoldc",
-        "IT'S SHOWTIME\r\nTALK TO THE HAND \"café??/\nline\0end\"\r\nYOU HAVE BEEN TERMINATED\r\n",
-    );
-    let c = dir.0.join("custom C.c");
-    let result = compiler()
-        .args(["--emit-c", "-o"])
-        .arg(&c)
-        .arg(&source)
-        .output()
-        .unwrap();
-    assert!(
-        result.status.success(),
-        "{}",
-        String::from_utf8_lossy(&result.stderr)
-    );
-
-    let expected = "café??/\nline\0end\n";
-    assert_eq!(stdout(run(Command::new(compile_c(&c)), b"")), expected);
-
-    let mut cli = compiler();
-    cli.arg("--run").arg(&source);
-    assert_eq!(stdout(run(cli, b"")), expected);
-    assert!(source
-        .with_extension(std::env::consts::EXE_EXTENSION)
-        .is_file());
+    let program =
+        "IT'S SHOWTIME\r\nTALK TO THE HAND \"café??/\nline\0end\"\r\nYOU HAVE BEEN TERMINATED\r\n";
+    let source = dir.write("with spaces.arnoldc", program);
+    for flags in [&[][..], &["--run"][..], &["-run"][..], &["--"][..]] {
+        let mut cli = interpreter();
+        cli.args(flags).arg(&source);
+        assert_eq!(stdout(run(cli, b"")), "café??/\nline\0end\n");
+    }
+    for flag in ["--emit-c", "-o"] {
+        let result = interpreter().arg(flag).arg(&source).output().unwrap();
+        assert!(!result.status.success());
+        assert!(String::from_utf8_lossy(&result.stderr).contains("unknown option"));
+    }
+    assert_eq!(fs::read_to_string(&source).unwrap(), program);
+    assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 1);
 }
 
 #[test]
-fn failed_compile_preserves_input_and_previous_output() {
-    let dir = Scratch::new();
-    let program = "IT'S SHOWTIME\nYOU HAVE BEEN TERMINATED";
-    let source = dir.write("example.arnoldc", program);
-    let result = compiler()
-        .args(["--emit-c", "-o"])
-        .arg(&source)
-        .arg(&source)
-        .output()
-        .unwrap();
-    assert!(!result.status.success());
-    assert_eq!(fs::read_to_string(&source).unwrap(), program);
-
-    let output = dir.write("existing", "previous build");
-    let invalid = dir.write("invalid.arnoldc", "IT'S SHOWTIME\nCHILL");
-    let result = compiler()
-        .arg("-o")
-        .arg(&output)
-        .arg(invalid)
-        .output()
-        .unwrap();
-    assert!(!result.status.success());
-    assert_eq!(fs::read_to_string(output).unwrap(), "previous build");
+fn returns_through_loops_and_deeply_recursive_calls() {
+    let source = "IT'S SHOWTIME\n\
+        HEY CHRISTMAS TREE result\nYOU SET US UP 0\n\
+        GET YOUR ASS TO MARS result\nDO IT NOW countdown 10000\n\
+        TALK TO THE HAND result\nYOU HAVE BEEN TERMINATED\n\
+        LISTEN TO ME VERY CAREFULLY countdown\n\
+        I NEED YOUR CLOTHES YOUR BOOTS AND YOUR MOTORCYCLE n\nGIVE THESE PEOPLE AIR\n\
+        STICK AROUND n\n\
+        GET TO THE CHOPPER n\nHERE IS MY INVITATION n\nGET DOWN 1\nENOUGH TALK\n\
+        GET YOUR ASS TO MARS n\nDO IT NOW countdown n\n\
+        I'LL BE BACK n\nCHILL\nI'LL BE BACK 42\nHASTA LA VISTA, BABY";
+    let mut output = Vec::new();
+    arnoldrust::interpret(source, &b""[..], &mut output).unwrap();
+    assert_eq!(output, b"42\n");
 }

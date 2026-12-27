@@ -1,6 +1,6 @@
-use crate::CompileError;
+use crate::Error;
 
-type Result<T, E = CompileError> = std::result::Result<T, E>;
+type Result<T, E = Error> = std::result::Result<T, E>;
 
 pub(crate) struct Method<'a> {
     pub(crate) line: usize,
@@ -92,8 +92,8 @@ struct Parser<'a> {
 }
 
 impl<'a> Parser<'a> {
-    fn error(&self, message: impl Into<String>) -> CompileError {
-        CompileError::at(self.line, message)
+    fn error(&self, message: impl Into<String>) -> Error {
+        Error::at(self.line, message)
     }
 
     fn advance_to(&mut self, rest: &'a str) {
@@ -351,7 +351,7 @@ impl<'a> Parser<'a> {
             self.finish_line()?;
             self.expect_line(READ)?;
             let destination = destination.ok_or_else(|| {
-                CompileError::at(line, format!("integer input requires {CALL_DESTINATION}"))
+                Error::at(line, format!("integer input requires {CALL_DESTINATION}"))
             })?;
             Ok(Kind::Read(destination))
         }

@@ -1,12 +1,9 @@
 use crate::parser::{self, Kind, Op, Operand};
-use crate::CompileError;
+use crate::Error;
 use std::collections::{hash_map::Entry, HashMap};
 
 pub(crate) struct Method<'a> {
-    pub(crate) name: Option<&'a str>,
-    pub(crate) arity: usize,
     pub(crate) slots: usize,
-    pub(crate) returns_value: bool,
     pub(crate) body: Vec<Statement<'a>>,
 }
 
@@ -16,7 +13,12 @@ pub(crate) enum Value {
     Variable(usize),
 }
 
-pub(crate) enum Statement<'a> {
+pub(crate) struct Statement<'a> {
+    pub(crate) line: usize,
+    pub(crate) kind: Instruction<'a>,
+}
+
+pub(crate) enum Instruction<'a> {
     Assign(usize, Value, Vec<(Op, Value)>),
     PrintInt(Value),
     PrintText(&'a str),
@@ -27,28 +29,23 @@ pub(crate) enum Statement<'a> {
     Return(Option<Value>),
 }
 
-type Result<T, E = CompileError> = std::result::Result<T, E>;
+type Result<T, E = Error> = std::result::Result<T, E>;
 
-pub(crate) fn lower<'a>(methods: &[parser::Method<'a>]) -> Result<Vec<Method<'a>>> {
+pub(crate) fn resolve<'a>(methods: &[parser::Method<'a>]) -> Result<(usize, Vec<Method<'a>>)> {
     let mut method_indices = HashMap::new();
-    let mut main = false;
+    let mut main = None;
     for (index, method) in methods.iter().enumerate() {
         if let Some(name) = method.name {
             if method_indices.insert(name, index).is_some() {
-                return Err(CompileError::at(
-                    method.line,
-                    format!("duplicate method {name}"),
-                ));
+                return Err(Error::at(method.line, format!("duplicate method {name}")));
             }
-        } else if std::mem::replace(&mut main, true) {
-            return Err(CompileError::at(method.line, "duplicate IT'S SHOWTIME"));
+        } else if main.replace(index).is_some() {
+            return Err(Error::at(method.line, "duplicate IT'S SHOWTIME"));
         }
     }
-    if !main {
-        return Err(CompileError::at(1, "missing IT'S SHOWTIME"));
-    }
+    let main = main.ok_or_else(|| Error::at(1, "missing IT'S SHOWTIME"))?;
 
-    let mut lowered = Vec::with_capacity(methods.len());
+    let mut resolved = Vec::with_capacity(methods.len());
     for method in methods {
         let mut function = Function {
             methods,
@@ -63,19 +60,17 @@ pub(crate) fn lower<'a>(methods: &[parser::Method<'a>]) -> Result<Vec<Method<'a>
         }
         let (mut body, falls_through) = function.block(&method.body)?;
         if falls_through {
-            body.push(Statement::Return(
-                method.returns_value.then_some(Value::Number(1)),
-            ));
+            body.push(Statement {
+                line: method.line,
+                kind: Instruction::Return(method.returns_value.then_some(Value::Number(1))),
+            });
         }
-        lowered.push(Method {
-            name: method.name,
-            arity: method.params.len(),
+        resolved.push(Method {
             slots: function.variables.len(),
-            returns_value: method.returns_value,
             body,
         });
     }
-    Ok(lowered)
+    Ok((main, resolved))
 }
 
 struct Function<'a, 'b> {
@@ -94,7 +89,7 @@ impl<'a> Function<'a, '_> {
                 entry.insert(slot);
                 Ok(slot)
             }
-            Entry::Occupied(_) => Err(CompileError::at(line, format!("duplicate variable {name}"))),
+            Entry::Occupied(_) => Err(Error::at(line, format!("duplicate variable {name}"))),
         }
     }
 
@@ -102,7 +97,7 @@ impl<'a> Function<'a, '_> {
         self.variables
             .get(name)
             .copied()
-            .ok_or_else(|| CompileError::at(line, format!("variable {name} has not been declared")))
+            .ok_or_else(|| Error::at(line, format!("variable {name} has not been declared")))
     }
 
     fn initialize(&mut self, slot: usize) {
@@ -118,7 +113,7 @@ impl<'a> Function<'a, '_> {
             Operand::Variable(name) => {
                 let slot = self.variable(name, line)?;
                 if self.initialized.get(slot) != Some(&true) {
-                    return Err(CompileError::at(
+                    return Err(Error::at(
                         line,
                         format!("variable {name} may be uninitialized"),
                     ));
@@ -144,12 +139,12 @@ impl<'a> Function<'a, '_> {
 
     fn statement(&mut self, statement: &parser::Statement<'a>) -> Result<(Statement<'a>, bool)> {
         let line = statement.line;
-        let statement = match &statement.kind {
+        let (kind, falls_through) = match &statement.kind {
             Kind::Declare(name, value) => {
                 let value = self.operand(*value, line)?;
                 let slot = self.declare(name, line)?;
                 self.initialize(slot);
-                Statement::Assign(slot, value, Vec::new())
+                (Instruction::Assign(slot, value, Vec::new()), true)
             }
             Kind::Assign(name, first, operations) => {
                 let slot = self.variable(name, line)?;
@@ -159,10 +154,10 @@ impl<'a> Function<'a, '_> {
                     .map(|&(op, rhs)| Ok((op, self.operand(rhs, line)?)))
                     .collect::<Result<_>>()?;
                 self.initialize(slot);
-                Statement::Assign(slot, first, operations)
+                (Instruction::Assign(slot, first, operations), true)
             }
-            Kind::PrintInt(value) => Statement::PrintInt(self.operand(*value, line)?),
-            Kind::PrintText(text) => Statement::PrintText(text),
+            Kind::PrintInt(value) => (Instruction::PrintInt(self.operand(*value, line)?), true),
+            Kind::PrintText(text) => (Instruction::PrintText(text), true),
             Kind::If(test, yes, no) => {
                 let test = self.operand(*test, line)?;
                 let entry = self.initialized.clone();
@@ -176,22 +171,22 @@ impl<'a> Function<'a, '_> {
                         *initialized &= yes_initialized.get(slot) == Some(&true);
                     }
                 }
-                return Ok((Statement::If(test, yes, no), yes_falls || no_falls));
+                (Instruction::If(test, yes, no), yes_falls || no_falls)
             }
             Kind::While(test, body) => {
                 let test = self.operand(*test, line)?;
                 let entry = self.initialized.clone();
                 let (body, _) = self.block(body)?;
                 self.initialized = entry;
-                Statement::While(test, body)
+                (Instruction::While(test, body), true)
             }
             Kind::Call(dest, name, args) => {
                 let &index = self.method_indices.get(name).ok_or_else(|| {
-                    CompileError::at(line, format!("method {name} has not been declared"))
+                    Error::at(line, format!("method {name} has not been declared"))
                 })?;
                 let method = &self.methods[index];
                 if args.len() != method.params.len() {
-                    return Err(CompileError::at(
+                    return Err(Error::at(
                         line,
                         format!(
                             "method {name} expects {} arguments, got {}",
@@ -202,7 +197,7 @@ impl<'a> Function<'a, '_> {
                 }
                 let slot = if let Some(dest) = dest {
                     if !method.returns_value {
-                        return Err(CompileError::at(
+                        return Err(Error::at(
                             line,
                             format!("method {name} does not return a value"),
                         ));
@@ -218,27 +213,27 @@ impl<'a> Function<'a, '_> {
                 if let Some(slot) = slot {
                     self.initialize(slot);
                 }
-                Statement::Call(slot, index, args)
+                (Instruction::Call(slot, index, args), true)
             }
             Kind::Read(dest) => {
                 let slot = self.variable(dest, line)?;
                 self.initialize(slot);
-                Statement::Read(slot)
+                (Instruction::Read(slot), true)
             }
             Kind::Return(value) => {
                 let value = match (self.returns_value, value) {
                     (false, None) => None,
                     (true, Some(value)) => Some(self.operand(*value, line)?),
                     (true, None) => {
-                        return Err(CompileError::at(line, "integer method must return a value"));
+                        return Err(Error::at(line, "integer method must return a value"));
                     }
                     (false, Some(_)) => {
-                        return Err(CompileError::at(line, "void method cannot return a value"));
+                        return Err(Error::at(line, "void method cannot return a value"));
                     }
                 };
-                return Ok((Statement::Return(value), false));
+                (Instruction::Return(value), false)
             }
         };
-        Ok((statement, true))
+        Ok((Statement { line, kind }, falls_through))
     }
 }
